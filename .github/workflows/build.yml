@@ -46,7 +46,7 @@ jobs:
         with:
           fetch-depth: 1
 
-      # Linux: distro botan-3 packages predate 3.13 (no GCM-SIV), build from source
+      # Linux: distro botan-3 packages predate 3.14 (GCM-SIV landed in 3.13), build from source
       - name: build Botan from source (Linux)
         if: runner.os == 'Linux'
         run: |
