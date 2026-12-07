@@ -4,20 +4,22 @@ image:https://github.com/confium/confium-plugin-botan/actions/workflows/build.ym
 
 Confium provider plugin backed by https://botan.randombit.net/[Botan 3].
 
-Requires **Botan >= 3.13** (the release that implemented RFC 8452
-AES-GCM-SIV, from https://github.com/randombit/botan/pull/5770[botan#5770]
-— a feature originally requested in
+Requires **Botan >= 3.14** (the current Botan 3 series baseline; 3.14.1
+is the reference build). The plugin needs the RFC 8452 AES-GCM-SIV
+implementation that first shipped in 3.13, from
+https://github.com/randombit/botan/pull/5770[botan#5770] — a feature
+originally requested in
 https://github.com/randombit/botan/issues/2221[botan#2221] and sponsored by
-Ribose).
+Ribose.
 
 == Versioning
 
 Plugin versions follow `{botan major}.{botan minor}.{plugin-local}` —
 the same scheme as ruby-botan: the major.minor pair tracks the baseline
-Botan release the plugin requires (3.13), and the patch component is
+Botan release the plugin requires (3.14), and the patch component is
 the plugin's own iteration counter on that baseline. When the required
 Botan baseline moves (e.g. to a future 4.x), the plugin moves to
-4.x.y. Release tags are `v<version>` (e.g. `v3.13.0`); pushing a tag
+4.x.y. Release tags are `v<version>` (e.g. `v3.14.0`); pushing a tag
 builds, tests, and attaches `libcfm-botan-<version>.{dylib,so,dll}`
 plus `SHA256SUMS` to the GitHub Release for `confium-publish` to hash
 and sign.
