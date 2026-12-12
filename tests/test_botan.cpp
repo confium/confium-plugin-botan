@@ -3,9 +3,14 @@
 // algorithms).
 
 #include <botan/hex.h>
+#include <botan/kdf.h>
+#include <botan/pwdhash.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -26,6 +31,22 @@ uint32_t cfmp_aead_decrypt_update(void *aead, const uint8_t *input, uint32_t inp
 uint32_t cfmp_aead_finalize(void *aead, uint8_t *tag, uint32_t tag_max, uint32_t *tag_len);
 uint32_t cfmp_aead_verify_tag(void *aead, const uint8_t *tag, uint32_t length);
 void     cfmp_aead_destroy(void *aead);
+
+uint32_t cfmp_rng_create(const void *cfm, void **rng, const char *algorithm, const void *opts);
+uint32_t cfmp_rng_reseed(void *rng, const uint8_t *data, uint32_t length);
+uint32_t cfmp_rng_add_entropy(void *rng, const uint8_t *data, uint32_t length);
+uint32_t cfmp_rng_generate(void *rng, uint8_t *output, uint32_t length);
+void     cfmp_rng_destroy(void *rng);
+
+uint32_t cfmp_kdf_create(const void *cfm, void **kdf, const char *algorithm, const void *opts);
+uint32_t cfmp_kdf_set_salt(void *kdf, const uint8_t *salt, uint32_t length);
+uint32_t cfmp_kdf_set_iterations(void *kdf, uint32_t iterations);
+uint32_t cfmp_kdf_set_memory_cost(void *kdf, uint64_t bytes);
+uint32_t cfmp_kdf_set_parallelism(void *kdf, uint32_t lanes);
+uint32_t cfmp_kdf_set_hash(void *kdf, const char *name);
+uint32_t cfmp_kdf_derive(void *kdf, const uint8_t *secret, uint32_t secret_len,
+                         uint8_t *output, uint32_t output_len);
+void     cfmp_kdf_destroy(void *kdf);
 }
 
 static int g_failures = 0;
@@ -304,6 +325,190 @@ test_unknown_algorithm()
     }
 }
 
+// ---- rng ----
+
+static void
+expect_rng_offer(const char *algo, bool want_handle)
+{
+    void *rng = (void *) (uintptr_t) 0x1;
+    if (cfmp_rng_create(nullptr, &rng, algo, nullptr) != CFM_BOTAN_OK ||
+        (rng != nullptr) != want_handle) {
+        FAIL("rng_create(%s) offer mismatch", algo);
+    }
+    if (!want_handle) {
+        return;
+    }
+    uint8_t first[32];
+    uint8_t second[32];
+    if (cfmp_rng_generate(rng, first, sizeof(first)) != CFM_BOTAN_OK ||
+        cfmp_rng_generate(rng, second, sizeof(second)) != CFM_BOTAN_OK) {
+        FAIL("rng_create(%s): generate failed", algo);
+    } else if (std::memcmp(first, second, sizeof(first)) == 0) {
+        FAIL("rng_create(%s): two consecutive generates produced identical output", algo);
+    }
+    uint8_t seed[32];
+    for (uint32_t i = 0; i < sizeof(seed); i++) {
+        seed[i] = (uint8_t) (i * 13 + 7);
+    }
+    if (cfmp_rng_add_entropy(rng, seed, sizeof(seed)) != CFM_BOTAN_OK ||
+        cfmp_rng_reseed(rng, seed, sizeof(seed)) != CFM_BOTAN_OK ||
+        cfmp_rng_generate(rng, second, sizeof(second)) != CFM_BOTAN_OK) {
+        FAIL("rng_create(%s): entropy/reseed path failed", algo);
+    }
+    cfmp_rng_destroy(rng);
+}
+
+static void
+test_rng()
+{
+    expect_rng_offer("System", true);
+    expect_rng_offer("ChaCha20DRBG", true);
+    expect_rng_offer("HMAC-DRBG-SHA256", true);
+    expect_rng_offer("HMAC-DRBG-SHA512", true);
+    expect_rng_offer("DoesNotExist", false);
+}
+
+// ---- kdf ----
+
+// Compare the plugin path against the same Botan primitives driven
+// directly: the wiring (name table, parameter plumbing, output buffer)
+// is what the plugin adds, so equality with a direct Botan call is the
+// exactness condition for every family.
+static void
+expect_kdf_matches_botan(const char *   confium_name,
+                         const char *   botan_spec,
+                         bool           kdf_api,
+                         uint32_t       iterations,
+                         uint64_t       memory_cost,
+                         uint32_t       parallelism,
+                         const uint8_t *secret,
+                         uint32_t       secret_len,
+                         const uint8_t *salt,
+                         uint32_t       salt_len,
+                         uint32_t       out_len)
+{
+    void *kdf = nullptr;
+    if (cfmp_kdf_create(nullptr, &kdf, confium_name, nullptr) != CFM_BOTAN_OK || kdf == nullptr) {
+        FAIL("kdf_create(%s) failed", confium_name);
+        return;
+    }
+    if (cfmp_kdf_set_salt(kdf, salt, salt_len) != CFM_BOTAN_OK) {
+        FAIL("kdf_create(%s): set_salt failed", confium_name);
+    }
+    if (iterations != 0 && cfmp_kdf_set_iterations(kdf, iterations) != CFM_BOTAN_OK) {
+        FAIL("kdf_create(%s): set_iterations failed", confium_name);
+    }
+    if (memory_cost != 0 && cfmp_kdf_set_memory_cost(kdf, memory_cost) != CFM_BOTAN_OK) {
+        FAIL("kdf_create(%s): set_memory_cost failed", confium_name);
+    }
+    if (parallelism != 0 && cfmp_kdf_set_parallelism(kdf, parallelism) != CFM_BOTAN_OK) {
+        FAIL("kdf_create(%s): set_parallelism failed", confium_name);
+    }
+    std::vector<uint8_t> got(out_len);
+    if (cfmp_kdf_derive(kdf, secret, secret_len, got.data(), out_len) != CFM_BOTAN_OK) {
+        FAIL("kdf_create(%s): derive failed", confium_name);
+    }
+
+    std::vector<uint8_t> want(out_len);
+    if (kdf_api) {
+        auto direct = Botan::KDF::create_or_throw(botan_spec);
+        direct->derive_key(want,
+                           std::span(secret, secret_len),
+                           std::span(salt, salt_len),
+                           {});
+    } else {
+        auto family = Botan::PasswordHashFamily::create_or_throw(botan_spec);
+        std::unique_ptr<Botan::PasswordHash> ph;
+        if (confium_name == std::string("Scrypt")) {
+            // the plugin fixes r = 8, as in RFC 7914
+            ph = family->from_params(memory_cost, 8, std::max<size_t>(parallelism, 1));
+        } else if (iterations != 0 && memory_cost != 0) {
+            ph = family->from_params(memory_cost, iterations, std::max<size_t>(parallelism, 1));
+        } else {
+            ph = family->from_params(iterations != 0 ? iterations : memory_cost);
+        }
+        ph->hash(want, std::string_view((const char *) secret, secret_len),
+                 std::span(salt, salt_len));
+    }
+    if (got != want) {
+        FAIL("kdf_create(%s): derived output differs from direct Botan call", confium_name);
+    }
+    cfmp_kdf_destroy(kdf);
+}
+
+static void
+test_kdf()
+{
+    const uint8_t secret[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    const uint8_t salt[8] = { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7 };
+
+    expect_kdf_matches_botan("HKDF-SHA256", "HKDF(SHA-256)", true, 0, 0, 0,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+    expect_kdf_matches_botan("HKDF-SHA512", "HKDF(SHA-512)", true, 0, 0, 0,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+    expect_kdf_matches_botan("HKDF-SHA3-256", "HKDF(SHA-3(256))", true, 0, 0, 0,
+                             secret, sizeof(secret), salt, sizeof(salt), 48);
+    expect_kdf_matches_botan("PBKDF2-HMAC-SHA256", "PBKDF2(SHA-256)", false, 4096, 0, 0,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+    expect_kdf_matches_botan("PBKDF2-HMAC-SHA512", "PBKDF2(SHA-512)", false, 4096, 0, 0,
+                             secret, sizeof(secret), salt, sizeof(salt), 64);
+    expect_kdf_matches_botan("Argon2id", "Argon2id", false, 2, 1024, 1,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+    expect_kdf_matches_botan("Argon2i", "Argon2i", false, 2, 1024, 1,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+    expect_kdf_matches_botan("Argon2d", "Argon2d", false, 2, 1024, 1,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+    expect_kdf_matches_botan("Scrypt", "Scrypt", false, 0, 1024, 1,
+                             secret, sizeof(secret), salt, sizeof(salt), 32);
+}
+
+static void
+test_kdf_errors()
+{
+    void *kdf = nullptr;
+    const uint8_t secret[4] = { 1, 2, 3, 4 };
+    uint8_t out[16];
+
+    // setters that do not apply to the family must error
+    if (cfmp_kdf_create(nullptr, &kdf, "HKDF-SHA256", nullptr) != CFM_BOTAN_OK || kdf == nullptr) {
+        FAIL("kdf_create HKDF-SHA256 failed");
+    } else {
+        if (cfmp_kdf_set_iterations(kdf, 1000) == CFM_BOTAN_OK) {
+            FAIL("HKDF accepted set_iterations");
+        }
+        if (cfmp_kdf_set_memory_cost(kdf, 1024) == CFM_BOTAN_OK) {
+            FAIL("HKDF accepted set_memory_cost");
+        }
+        if (cfmp_kdf_set_hash(kdf, "SHA-256") == CFM_BOTAN_OK) {
+            FAIL("HKDF accepted set_hash");
+        }
+        cfmp_kdf_destroy(kdf);
+    }
+
+    // PBKDF2 without iterations cannot derive
+    if (cfmp_kdf_create(nullptr, &kdf, "PBKDF2-HMAC-SHA256", nullptr) != CFM_BOTAN_OK ||
+        kdf == nullptr) {
+        FAIL("kdf_create PBKDF2-HMAC-SHA256 failed");
+    } else {
+        if (cfmp_kdf_derive(kdf, secret, sizeof(secret), out, sizeof(out)) == CFM_BOTAN_OK) {
+            FAIL("PBKDF2 derived without iterations");
+        }
+        cfmp_kdf_destroy(kdf);
+    }
+
+    // unknown / unsupported algorithms report no offer
+    void *handle = (void *) (uintptr_t) 0x1;
+    if (cfmp_kdf_create(nullptr, &handle, "S2K-Iterated", nullptr) != CFM_BOTAN_OK ||
+        handle != nullptr) {
+        FAIL("S2K-Iterated must report no offer, got a handle");
+    }
+    handle = (void *) (uintptr_t) 0x1;
+    if (cfmp_kdf_create(nullptr, &handle, "DoesNotExist", nullptr) != CFM_BOTAN_OK ||
+        handle != nullptr) {
+        FAIL("unknown KDF must report no offer, got a handle");
+    }
+}
+
 int
 main()
 {
@@ -314,6 +519,9 @@ main()
     test_roundtrip("AES-256-GCM", 32, false);
     test_roundtrip("ChaCha20-Poly1305", 32, false);
     test_unknown_algorithm();
+    test_rng();
+    test_kdf();
+    test_kdf_errors();
 
     if (g_failures > 0) {
         std::printf("%d test(s) FAILED\n", g_failures);

@@ -1,12 +1,20 @@
 #include <botan/aead.h>
 #include <botan/exceptn.h>
 #include <botan/hash.h>
+#include <botan/hmac_drbg.h>
+#include <botan/kdf.h>
+#include <botan/mac.h>
+#include <botan/pwdhash.h>
 #include <botan/secmem.h>
+#include <botan/system_rng.h>
+#include <botan/chacha_rng.h>
 #include <stdint.h>
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define PUBLICAPI __attribute__((visibility("default")))
@@ -44,6 +52,8 @@ struct Confium;
 struct Options;
 struct Hash;
 struct Aead;
+struct Rng;
+struct Kdf;
 
 extern "C" {
 PUBLICAPI uint32_t cfmp_interface_version(Confium *cfm);
@@ -85,6 +95,37 @@ PUBLICAPI uint32_t cfmp_aead_decrypt_update(Aead *       aead,
 PUBLICAPI uint32_t cfmp_aead_finalize(Aead *aead, uint8_t *tag, uint32_t tag_max, uint32_t *tag_len);
 PUBLICAPI uint32_t cfmp_aead_verify_tag(Aead *aead, const uint8_t *tag, uint32_t length);
 PUBLICAPI void     cfmp_aead_destroy(Aead *aead);
+
+PUBLICAPI uint32_t cfmp_rng_create(const Confium *cfm,
+                                   Rng **        rng,
+                                   const char *  algorithm,
+                                   const Options *opts);
+PUBLICAPI uint32_t cfmp_rng_reseed(Rng *       rng,
+                                   const uint8_t *data,
+                                   uint32_t    length);
+PUBLICAPI uint32_t cfmp_rng_add_entropy(Rng *       rng,
+                                        const uint8_t *data,
+                                        uint32_t    length);
+PUBLICAPI uint32_t cfmp_rng_generate(Rng *   rng,
+                                     uint8_t *output,
+                                     uint32_t length);
+PUBLICAPI void     cfmp_rng_destroy(Rng *rng);
+
+PUBLICAPI uint32_t cfmp_kdf_create(const Confium *cfm,
+                                   Kdf **         kdf,
+                                   const char *   algorithm,
+                                   const Options *opts);
+PUBLICAPI uint32_t cfmp_kdf_set_salt(Kdf *kdf, const uint8_t *salt, uint32_t length);
+PUBLICAPI uint32_t cfmp_kdf_set_iterations(Kdf *kdf, uint32_t iterations);
+PUBLICAPI uint32_t cfmp_kdf_set_memory_cost(Kdf *kdf, uint64_t bytes);
+PUBLICAPI uint32_t cfmp_kdf_set_parallelism(Kdf *kdf, uint32_t lanes);
+PUBLICAPI uint32_t cfmp_kdf_set_hash(Kdf *kdf, const char *name);
+PUBLICAPI uint32_t cfmp_kdf_derive(Kdf *       kdf,
+                                   const uint8_t *secret,
+                                   uint32_t    secret_len,
+                                   uint8_t *   output,
+                                   uint32_t    output_len);
+PUBLICAPI void     cfmp_kdf_destroy(Kdf *kdf);
 }
 
 uint32_t
@@ -114,6 +155,8 @@ cfmp_query_interfaces(Confium *cfm)
     static const uint8_t interfaces[] = {
       'h', 'a', 's', 'h', '\0', 0x00,
       'a', 'e', 'a', 'd', '\0', 0x00,
+      'r', 'n', 'g', '\0', 0x00,
+      'k', 'd', 'f', '\0', 0x00,
       '\0',
     };
     return interfaces;
@@ -499,5 +542,334 @@ void
 cfmp_aead_destroy(Aead *aead)
 {
     auto obj = (Aead *) aead;
+    delete obj;
+}
+
+/*
+ * rng interface
+ *
+ * Confium `System` maps to Botan's OS-backed System_RNG; `ChaCha20DRBG`
+ * (NIST SP 800-90A style) maps to ChaCha_RNG seeded from System_RNG,
+ * with automatic reseeding from the same source; `HMAC-DRBG-SHA256` /
+ * `HMAC-DRBG-SHA512` map to HMAC_DRBG seeded and auto-reseeded from
+ * System_RNG.
+ */
+
+enum class RngKind {
+    System,
+    ChaCha20DRBG,
+    HmacDrbgSha256,
+    HmacDrbgSha512,
+};
+
+struct Rng {
+    RngKind                        kind = RngKind::System;
+    Botan::System_RNG              underlying;
+    std::unique_ptr<Botan::RandomNumberGenerator> rng;
+};
+
+uint32_t
+cfmp_rng_create(const Confium *cfm,
+                Rng **         rng,
+                const char *   algorithm,
+                const Options *opts)
+try {
+    if (rng == nullptr) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    *rng = nullptr;
+    RngKind kind;
+    if (algorithm != nullptr && std::strcmp(algorithm, "System") == 0) {
+        kind = RngKind::System;
+    } else if (algorithm != nullptr && std::strcmp(algorithm, "ChaCha20DRBG") == 0) {
+        kind = RngKind::ChaCha20DRBG;
+    } else if (algorithm != nullptr && std::strcmp(algorithm, "HMAC-DRBG-SHA256") == 0) {
+        kind = RngKind::HmacDrbgSha256;
+    } else if (algorithm != nullptr && std::strcmp(algorithm, "HMAC-DRBG-SHA512") == 0) {
+        kind = RngKind::HmacDrbgSha512;
+    } else {
+        // report "not offered" so the runtime can try other providers
+        return CFM_BOTAN_OK;
+    }
+    auto obj = new Rng();
+    obj->kind = kind;
+    switch (kind) {
+    case RngKind::System:
+        obj->rng = std::make_unique<Botan::System_RNG>();
+        break;
+    case RngKind::ChaCha20DRBG:
+        // seed from the OS at construction; keep drawing automatic
+        // reseeds from the same source
+        obj->rng = std::make_unique<Botan::ChaCha_RNG>(
+            obj->underlying, Botan::RandomNumberGenerator::DefaultReseedInterval);
+        break;
+    case RngKind::HmacDrbgSha256:
+        obj->rng = std::make_unique<Botan::HMAC_DRBG>(
+            Botan::MessageAuthenticationCode::create_or_throw("HMAC(SHA-256)"),
+            obj->underlying);
+        break;
+    case RngKind::HmacDrbgSha512:
+        obj->rng = std::make_unique<Botan::HMAC_DRBG>(
+            Botan::MessageAuthenticationCode::create_or_throw("HMAC(SHA-512)"),
+            obj->underlying);
+        break;
+    }
+    *rng = (Rng *) obj;
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_rng_reseed(Rng *rng, const uint8_t *data, uint32_t length)
+try {
+    auto obj = (Rng *) rng;
+    if (data == nullptr && length != 0) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->rng->add_entropy(std::span(data, length));
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_rng_add_entropy(Rng *rng, const uint8_t *data, uint32_t length)
+try {
+    auto obj = (Rng *) rng;
+    if (data == nullptr && length != 0) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->rng->add_entropy(std::span(data, length));
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_rng_generate(Rng *rng, uint8_t *output, uint32_t length)
+try {
+    auto obj = (Rng *) rng;
+    if (output == nullptr && length != 0) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->rng->randomize(std::span(output, length));
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+void
+cfmp_rng_destroy(Rng *rng)
+{
+    auto obj = (Rng *) rng;
+    delete obj;
+}
+
+/*
+ * kdf interface
+ *
+ * Algorithm families and the setters each one honours:
+ *
+ * | family | salt | iterations | memory_cost | parallelism |
+ * |--------|------|-----------|-------------|-------------|
+ * | HKDF-*          | yes | no  | no  | no  |
+ * | PBKDF2-HMAC-*   | yes | yes | no  | no  |
+ * | Argon2id/i/d    | yes | yes (t) | yes (KiB) | yes (lanes) |
+ * | Scrypt          | yes | no  | yes (N) | yes (p) |
+ *
+ * `set_hash` is honoured by no family: the digest is part of the
+ * algorithm name (`HKDF-SHA256`, `PBKDF2-HMAC-SHA512`, ...), so a
+ * caller receives an error rather than a silently ignored setter.
+ * The OpenPGP S2K family is not offered (Botan 3 has no S2K module).
+ */
+
+enum class KdfFamily {
+    Hkdf,
+    Pbkdf2,
+    Argon2,
+    Scrypt,
+};
+
+struct KdfAlgoInfo {
+    const char *confium_name;
+    KdfFamily   family;
+    const char *botan_spec;
+};
+
+static const KdfAlgoInfo
+kdf_algorithms[] = {
+  { "HKDF-SHA256", KdfFamily::Hkdf, "HKDF(SHA-256)" },
+  { "HKDF-SHA512", KdfFamily::Hkdf, "HKDF(SHA-512)" },
+  { "HKDF-SHA3-256", KdfFamily::Hkdf, "HKDF(SHA-3(256))" },
+  { "HKDF-SHA3-512", KdfFamily::Hkdf, "HKDF(SHA-3(512))" },
+  { "PBKDF2-HMAC-SHA256", KdfFamily::Pbkdf2, "PBKDF2(SHA-256)" },
+  { "PBKDF2-HMAC-SHA512", KdfFamily::Pbkdf2, "PBKDF2(SHA-512)" },
+  { "Argon2id", KdfFamily::Argon2, "Argon2id" },
+  { "Argon2i", KdfFamily::Argon2, "Argon2i" },
+  { "Argon2d", KdfFamily::Argon2, "Argon2d" },
+  { "Scrypt", KdfFamily::Scrypt, "Scrypt" },
+};
+
+static const KdfAlgoInfo *
+kdf_algorithm_of(const char *name)
+{
+    if (name == nullptr) {
+        return nullptr;
+    }
+    for (const auto &entry : kdf_algorithms) {
+        if (std::strcmp(entry.confium_name, name) == 0) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+struct Kdf {
+    const KdfAlgoInfo *algo = nullptr;
+    // HKDF only
+    std::unique_ptr<Botan::KDF> kdf;
+    // password-hash families only
+    std::unique_ptr<Botan::PasswordHashFamily> family;
+    Botan::secure_vector<uint8_t>              salt;
+    size_t                                     iterations = 0;
+    size_t                                     memory_cost = 0;
+    size_t                                     parallelism = 0;
+};
+
+uint32_t
+cfmp_kdf_create(const Confium *cfm,
+                Kdf **         kdf,
+                const char *   algorithm,
+                const Options *opts)
+try {
+    if (kdf == nullptr) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    *kdf = nullptr;
+    auto algo = kdf_algorithm_of(algorithm);
+    if (algo == nullptr) {
+        // report "not offered" so the runtime can try other providers
+        return CFM_BOTAN_OK;
+    }
+    auto obj = new Kdf();
+    obj->algo = algo;
+    if (algo->family == KdfFamily::Hkdf) {
+        obj->kdf = Botan::KDF::create_or_throw(algo->botan_spec);
+    } else {
+        obj->family = Botan::PasswordHashFamily::create_or_throw(algo->botan_spec);
+    }
+    *kdf = (Kdf *) obj;
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_kdf_set_salt(Kdf *kdf, const uint8_t *salt, uint32_t length)
+try {
+    auto obj = (Kdf *) kdf;
+    if (salt == nullptr && length != 0) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->salt.assign(salt, salt + length);
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_kdf_set_iterations(Kdf *kdf, uint32_t iterations)
+try {
+    auto obj = (Kdf *) kdf;
+    if (obj->algo->family != KdfFamily::Pbkdf2 && obj->algo->family != KdfFamily::Argon2) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->iterations = iterations;
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_kdf_set_memory_cost(Kdf *kdf, uint64_t bytes)
+try {
+    auto obj = (Kdf *) kdf;
+    if (obj->algo->family != KdfFamily::Argon2 && obj->algo->family != KdfFamily::Scrypt) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->memory_cost = bytes;
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_kdf_set_parallelism(Kdf *kdf, uint32_t lanes)
+try {
+    auto obj = (Kdf *) kdf;
+    if (obj->algo->family != KdfFamily::Argon2 && obj->algo->family != KdfFamily::Scrypt) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    obj->parallelism = lanes;
+    return CFM_BOTAN_OK;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_kdf_set_hash(Kdf *kdf, const char *name)
+try {
+    (void) kdf;
+    (void) name;
+    // every supported family embeds its digest in the algorithm name
+    return CFM_BOTAN_INVALID_INPUT;
+}
+FFI_GUARD
+
+uint32_t
+cfmp_kdf_derive(Kdf *         kdf,
+                const uint8_t *secret,
+                uint32_t      secret_len,
+                uint8_t *     output,
+                uint32_t      output_len)
+try {
+    auto obj = (Kdf *) kdf;
+    if ((secret == nullptr && secret_len != 0) ||
+        (output == nullptr && output_len != 0)) {
+        return CFM_BOTAN_INVALID_INPUT;
+    }
+    const auto secret_span = std::span(secret, secret_len);
+    const auto out = std::span<uint8_t>(output, output_len);
+    const auto password = std::string_view((const char *) secret, secret_len);
+    switch (obj->algo->family) {
+    case KdfFamily::Hkdf:
+        if (obj->kdf == nullptr) {
+            return CFM_BOTAN_ERROR;
+        }
+        obj->kdf->derive_key(out, secret_span, obj->salt, {});
+        return CFM_BOTAN_OK;
+    case KdfFamily::Pbkdf2:
+        if (obj->iterations == 0 || obj->salt.empty()) {
+            return CFM_BOTAN_INVALID_INPUT;
+        }
+        obj->family->from_params(obj->iterations)->hash(out, password, obj->salt);
+        return CFM_BOTAN_OK;
+    case KdfFamily::Argon2:
+        if (obj->iterations == 0 || obj->memory_cost == 0 || obj->salt.empty()) {
+            return CFM_BOTAN_INVALID_INPUT;
+        }
+        obj->family
+            ->from_params(obj->memory_cost, obj->iterations, std::max<size_t>(obj->parallelism, 1))
+            ->hash(out, password, obj->salt);
+        return CFM_BOTAN_OK;
+    case KdfFamily::Scrypt:
+        if (obj->memory_cost == 0 || obj->salt.empty()) {
+            return CFM_BOTAN_INVALID_INPUT;
+        }
+        obj->family
+            ->from_params(obj->memory_cost, 8, std::max<size_t>(obj->parallelism, 1))
+            ->hash(out, password, obj->salt);
+        return CFM_BOTAN_OK;
+    }
+    return CFM_BOTAN_ERROR;
+}
+FFI_GUARD
+
+void
+cfmp_kdf_destroy(Kdf *kdf)
+{
+    auto obj = (Kdf *) kdf;
     delete obj;
 }
