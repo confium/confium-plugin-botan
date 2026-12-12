@@ -36,6 +36,23 @@ and sign.
 | `aead`
 | `AES-128-GCM-SIV`, `AES-256-GCM-SIV` (RFC 8452), `AES-256-GCM`,
   `ChaCha20-Poly1305`
+
+| `rng`
+| `System` (OS CSPRNG), `ChaCha20DRBG` (SP 800-90A style, ChaCha_RNG
+  seeded and auto-reseeded from the OS), `HMAC-DRBG-SHA256`,
+  `HMAC-DRBG-SHA512`
+
+| `kdf`
+| `HKDF-SHA256`, `HKDF-SHA512`, `HKDF-SHA3-256`, `HKDF-SHA3-512`;
+  `PBKDF2-HMAC-SHA256`, `PBKDF2-HMAC-SHA512`; `Argon2id`, `Argon2i`,
+  `Argon2d` (iterations = pass count, memory cost in KiB, parallelism =
+  lanes); `Scrypt` (memory cost = N, r fixed at 8, parallelism = p)
+
+a| Not yet offered
+| The OpenPGP S2K family (`S2K-Simple`, `S2K-Salted`, `S2K-Iterated`,
+  `S2K-Argon2`) needs interface-level decisions (S2K's `set_hash`
+  semantics and the RFC 4880/9580 iteration-count encoding) and is
+  tracked separately in the interface-matrix work.
 |===
 
 == Decrypt semantics for SIV modes
@@ -57,5 +74,5 @@ contract this means:
 mkdir build && cd build
 cmake ..          # Botan 3 is located via pkg-config or CMAKE_PREFIX_PATH
 cmake --build .
-ctest             # runs the hash + RFC 8452 vector tests
+ctest             # runs the hash, RFC 8452 vector, rng, and kdf tests
 ----
