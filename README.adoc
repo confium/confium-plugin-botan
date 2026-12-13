@@ -48,11 +48,30 @@ and sign.
   `Argon2d` (iterations = pass count, memory cost in KiB, parallelism =
   lanes); `Scrypt` (memory cost = N, r fixed at 8, parallelism = p)
 
+| `symmetric`
+| `AES-128/192/256` (`-CTR`, `-CFB`, `-CBC`), `ChaCha20`,
+  `Camellia-128/192/256`, `Twofish`, `SM4`, `3DES`, `CAST5`,
+  `Blowfish`, `IDEA` (case-insensitive, hyphen/underscore tolerant)
+
+| `kem`
+| `ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024` (FIPS 203, Raw shared secret;
+  accepts SPKI/PKCS#8 DER/PEM or raw FIPS 203 keys)
+
+| `signature`
+| `Ed25519`, `Ed448`; `ECDSA-P256`, `ECDSA-P384`, `ECDSA-P521`,
+  `ECDSA-secp256k1`, `ECDSA-brainpool256r1/384r1/512r1`;
+  `RSA-2048/3072/4096` (PSS); `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`
+  (FIPS 204); `SLH-DSA-SHAKE-128f/128s/256s`, `SLH-DSA-SHA2-128f/128s`
+  (FIPS 205)
+
+| `keyfmt`
+| `PKCS#8-DER`, `PKCS#8-PEM`, `SPKI-DER`, `SPKI-PEM` (parse, serialize,
+  kind query, algorithm name, and `cfmp_keyfmt_public` secret stripping)
+
 a| Not yet offered
 | The OpenPGP S2K family (`S2K-Simple`, `S2K-Salted`, `S2K-Iterated`,
-  `S2K-Argon2`) needs interface-level decisions (S2K's `set_hash`
-  semantics and the RFC 4880/9580 iteration-count encoding) and is
-  tracked separately in the interface-matrix work.
+  `S2K-Argon2`) needs interface-level decisions (`set_hash` semantics
+  and RFC 4880/9580 iteration encoding).
 |===
 
 == Decrypt semantics for SIV modes
